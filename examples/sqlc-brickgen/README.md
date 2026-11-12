@@ -95,6 +95,15 @@ transaction, parent table first:
 A wave that fails rolls back whole, so the tables hold exactly the waves that committed. `--jobs`
 waves are written at once, each on its own session.
 
+Beside the waves, the load writes `lego_online_prices`, the online shop's price of each set it
+writes that is on sale: one row on the set's first day on sale, and one on each day the shop
+changes the price, every 1 to 13 days (`GAP_DAYS` in `src/prices.rs`) for one to three years
+(`SHELF_DAYS`), about a hundred rows a set. The price in force on a day is the last one set on or
+before it. The load walks the days in order and writes one calendar month a transaction, every
+month on one session of its own, so the table lies in the order of its days as it is loaded, and
+nothing sorts it. It is written on every load, whatever `--indexes` says, and the `SUMMARY prices`
+lines give its rows in each year.
+
 Each batch is sent with `COPY … FROM STDIN` in binary format by default (`--copy-format text` for
 the text format, `--method unnest` for `INSERT … SELECT FROM UNNEST` batches). The primary keys are
 built after the load (`--index-timing before` builds them first). So are the composite indexes a
@@ -110,8 +119,10 @@ the load builds the unique keys the tables declare besides their primary keys (`
 `(inventory_id, part_num, color_id, is_spare)`, and of the nested sets, `(inventory_id, set_num)`,
 which have no primary key. It also builds what a DBA adds for the searches the other indexes do
 not serve (`SEARCHES`): a `text_pattern_ops` key for a postcode by its prefix, a GiST on the
-builders' homes by distance (`ll_to_earth`), and GINs on part names by their words and on part and
-set names by trigrams.
+builders' homes by distance (`ll_to_earth`), an SP-GiST on the same homes as points on a map,
+`point(longitude, latitude)`, for a window of degrees, GINs on part names by their words and on
+part and set names by trigrams, a hash on the sets' names for a set by its exact name, and a BRIN
+on the prices' day, `priced_on`, which keeps the first and last day of each run of pages.
 
 The generator writes its own lines and nested sets merged on those keys, and the real catalogue's
 unchanged. So when the keys or partitions are asked for, it first checks that the real catalogue
@@ -245,10 +256,15 @@ The program prints each trap, its rate and how many it planted when it starts.
 `--traps` says which traps are planted: `all` (the default), `none`, or a list such as `K1,K3,D5`.
 Only the traps planted at a rate and O5, which the `paired` phase writes, can be left out; naming
 any other is refused. The others arise from the real catalogue, from the rows of other traps, or
-from how every wave is written, and are there whatever `--traps` says: so are the purchases that
+from how the tables are written, and are there whatever `--traps` says: so are the purchases that
 fall in a clock change or across a month by themselves. Without O5, the `paired` phase writes its
 sets as `natural` does. D5's pre-orders name a set that is not out yet, which only B2 and B5 plant,
 so D5 is refused without one of them.
+
+The rows' order on disk is the load's, and two traps name it. Each wave's rows are written in a
+shuffled order (O1), so a query that leans on that order shows it. The online shop's prices are
+written one day after another (O6), so a query that reads them without `ORDER BY` gets them by day,
+which looks right and is not promised.
 
 Every reference in the generated tables names a row its table holds, traps included:
 

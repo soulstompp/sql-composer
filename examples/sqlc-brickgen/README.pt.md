@@ -101,6 +101,16 @@ numa só transação, a tabela-mãe primeiro:
 Uma onda que falhe é desfeita por inteiro, pelo que as tabelas guardam exatamente as ondas que
 foram confirmadas; e escrevem-se `--jobs` ondas ao mesmo tempo, cada uma na sua sessão.
 
+Ao lado das ondas, a carga escreve a `lego_online_prices`, o preço que a loja online pede por cada
+caixa que escreve e que está à venda: uma linha no primeiro dia em que a caixa se vende e outra a
+cada mudança de preço, que a loja faz com 1 a 13 dias de intervalo (`GAP_DAYS` em `src/prices.rs`)
+durante um a três anos (`SHELF_DAYS`), o que dá cerca de cem linhas por caixa; o preço em vigor
+num dia é o último fixado nesse dia ou antes dele. A carga percorre os dias por ordem e escreve um
+mês de calendário por transação, todos os meses na mesma sessão, que é só sua, pelo que a tabela
+fica, tal como é carregada, na ordem dos seus dias, sem que nada a ordene; escreve-se em todas as
+cargas, diga o `--indexes` o que disser, e as linhas `SUMMARY prices` dão quantas linhas tem cada
+ano.
+
 Cada lote segue por `COPY … FROM STDIN`, em formato binário por omissão (o `--copy-format text`
 usa o formato de texto, e o `--method unnest` lotes de `INSERT … SELECT FROM UNNEST`). As chaves
 primárias constroem-se depois da carga (o `--index-timing before` constrói-as antes), e o mesmo
@@ -117,8 +127,12 @@ códigos postais e as chaves naturais das entradas dos inventários,
 `(inventory_id, part_num, color_id, is_spare)`, e das caixas aninhadas, `(inventory_id, set_num)`,
 que não têm chave primária. Constrói também o que um DBA acrescenta para as pesquisas que os outros
 índices não servem (`SEARCHES`): uma chave `text_pattern_ops` para encontrar um código postal pelo
-prefixo, um GiST sobre as casas dos construtores, pela distância (`ll_to_earth`), e GIN sobre os
-nomes das peças, pelas suas palavras, e sobre os nomes das peças e das caixas, por trigramas.
+prefixo, um GiST sobre as casas dos construtores, pela distância (`ll_to_earth`), um SP-GiST sobre
+essas mesmas casas como pontos num mapa, `point(longitude, latitude)`, para uma janela de graus,
+GIN sobre os nomes das peças, pelas suas palavras, e sobre os nomes das peças e das caixas, por
+trigramas, um hash sobre os nomes das caixas, para encontrar uma caixa pelo nome exato, e um BRIN
+sobre o dia dos preços, `priced_on`, que guarda o primeiro e o último dia de cada sequência de
+páginas.
 
 As entradas e as caixas aninhadas que o gerador escreve saem já fundidas nessas chaves, e as do
 catálogo real tal como estão; por isso, quando se pedem as chaves ou as partições, o gerador
@@ -267,11 +281,16 @@ plantada fica listada no `trap_manifest`, com a fase, a onda, e a raiz e década
 O `--traps` diz que armadilhas se plantam: `all` (por omissão), `none`, ou uma lista como
 `K1,K3,D5`. Só se podem deixar de fora as armadilhas plantadas a uma taxa e a O5, que a fase
 `paired` escreve, e nomear qualquer outra é recusado; as restantes nascem do catálogo real, das
-linhas de outras armadilhas ou da maneira como cada onda se escreve, e estão lá diga o `--traps` o
-que disser, tal como as compras que, por si sós, caem numa mudança de hora ou atravessam um mês. Sem
+linhas de outras armadilhas ou da maneira como as tabelas se escrevem, e estão lá diga o `--traps`
+o que disser, tal como as compras que, por si sós, caem numa mudança de hora ou atravessam um mês. Sem
 a O5, a fase `paired` escreve as suas caixas como a `natural` as escreve. As pré-encomendas da D5
 nomeiam uma caixa que ainda não saiu, coisa que só a B2 e a B5 plantam, pelo que a D5 é recusada sem
 uma delas.
+
+A ordem das linhas no disco é a da carga, e há duas armadilhas que a nomeiam: as linhas de cada
+onda escrevem-se numa ordem baralhada (O1), para que uma consulta que se apoie nessa ordem se
+denuncie, e os preços da loja online escrevem-se um dia depois do outro (O6), pelo que uma consulta
+que os leia sem `ORDER BY` os recebe por dia, o que parece certo e não está prometido.
 
 Cada referência nas tabelas geradas nomeia uma linha que a sua tabela tem, armadilhas incluídas:
 

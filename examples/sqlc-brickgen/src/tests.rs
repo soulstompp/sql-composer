@@ -13,6 +13,7 @@ use crate::encode::{Enc, Format};
 use crate::load::{index_name, KeyPart, COMPOSITE_INDEXES, NAME_BYTES};
 use crate::paired;
 use crate::placement::{PatternSettings, Placement};
+use crate::prices;
 use crate::traps::{Trap, DECLS};
 use crate::world::{self, BuilderWave, SetWave, Stamp, Synthesis, World};
 
@@ -263,6 +264,7 @@ struct Everything {
     sets: Vec<SetWave>,
     builders: Vec<BuilderWave>,
     plan: Vec<world::ManifestOut>,
+    prices: Vec<prices::Month>,
 }
 
 fn generate(w: &World) -> Everything {
@@ -282,6 +284,10 @@ fn generate(w: &World) -> Everything {
         sets,
         builders,
         plan: w.plan_manifest(),
+        prices: {
+            let mut series = prices::Series::new(w, w.synthesis.sets);
+            std::iter::from_fn(|| series.next_month(w)).collect()
+        },
     }
 }
 
@@ -378,6 +384,11 @@ fn written(w: &World, e: &Everything) -> BTreeMap<&'static str, Written> {
         label: String::new(),
         levels: vec![("trap_manifest", crate::load::Level::Manifest(&e.plan))],
     });
+    batches.extend(
+        e.prices
+            .iter()
+            .map(|m| crate::load::price_batches(String::new(), &m.rows)),
+    );
     for b in &batches {
         for (name, level) in &b.levels {
             level.encode(&mut enc);
@@ -445,6 +456,7 @@ const REFERENCES: &[Reference] = &[
         "postcode_id",
     ),
     ("lego_builders", "street_id", "lego_streets", "street_id"),
+    ("lego_online_prices", "set_num", "lego_sets", "set_num"),
 ];
 
 fn cols(list: &str) -> Vec<&str> {
@@ -1894,3 +1906,81 @@ const AT_0_0_2: &[(&str, usize, u64)] = &[
     ("lego_themes", 16, 7392002530019857455),
     ("trap_manifest", 13799, 4643659456337471162),
 ];
+
+/// The online shop's prices are written one day after another: every row's day is no earlier than
+/// the row's before it, in the order the load writes them, and each month's rows are that month's.
+#[test]
+fn the_prices_are_written_one_day_after_another() {
+    let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
+    let e = generate(&w);
+    let db = written(&w, &e);
+    let t = &db["lego_online_prices"];
+    let days: Vec<&str> = t
+        .rows
+        .iter()
+        .map(|r| r[t.at("priced_on")].as_deref().expect("a day"))
+        .collect();
+    assert!(days.len() > 100_000, "{} rows", days.len());
+    for pair in days.windows(2) {
+        assert!(pair[0] <= pair[1], "{} written before {}", pair[0], pair[1]);
+    }
+    for m in &e.prices {
+        assert!(!m.rows.is_empty(), "{} holds no row", m.label);
+        for r in &m.rows {
+            let (y, mo, _) = calendar::civil_from_days(r.priced_on);
+            assert_eq!(format!("{y:04}-{mo:02}"), m.label);
+        }
+    }
+}
+
+/// Every set on sale has a launch price on its first day on sale, then a new price every 1 to 13
+/// days, a step up or down, for one to three years at most: about a hundred rows a set over a
+/// whole shelf life. No other set has a price.
+#[test]
+fn each_set_on_sale_has_about_a_hundred_prices() {
+    let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
+    let e = generate(&w);
+    let mut by_set: HashMap<&str, Vec<&prices::PriceOut>> = HashMap::new();
+    for r in e.prices.iter().flat_map(|m| &m.rows) {
+        by_set.entry(&r.set_num).or_default().push(r);
+    }
+    let today = calendar::days_from_civil(world::TODAY.0, world::TODAY.1, world::TODAY.2);
+    let (gap, shelf) = (prices::GAP_DAYS, prices::SHELF_DAYS);
+    let mut whole_lives = Vec::new();
+    for &set in &w.buyable {
+        let set_num = w.set_named(set).0;
+        let first = w.timeline_of(set).expect("on sale").lo;
+        let rows = by_set
+            .remove(set_num.as_str())
+            .unwrap_or_else(|| panic!("{set_num} is on sale and has no price"));
+        assert_eq!(
+            rows[0].priced_on, first,
+            "{set_num} launches on its first day"
+        );
+        for pair in rows.windows(2) {
+            let days = pair[1].priced_on - pair[0].priced_on;
+            assert!((gap.0..=gap.1).contains(&days), "{set_num}: {days} days");
+            assert_ne!(pair[0].price_cents, pair[1].price_cents, "{set_num}");
+        }
+        assert!(rows.iter().all(|r| r.price_cents >= 99), "{set_num}");
+        let last = rows.last().expect("a row").priced_on;
+        assert!(last - first <= shelf.1 && last <= today, "{set_num}");
+        if first + shelf.1 < today {
+            whole_lives.push(rows.len());
+        }
+    }
+    assert!(
+        by_set.is_empty(),
+        "priced and not on sale: {:?}",
+        by_set.keys()
+    );
+    assert!(whole_lives.len() > 1000, "{} sets", whole_lives.len());
+    let mean = whole_lives.iter().sum::<usize>() as f64 / whole_lives.len() as f64;
+    assert!((95.0..=115.0).contains(&mean), "{mean} rows a set");
+    let (least, most) = (
+        whole_lives.iter().min().unwrap(),
+        whole_lives.iter().max().unwrap(),
+    );
+    assert!(*least > (shelf.0 / gap.1) as usize, "{least}");
+    assert!(*most <= 1 + shelf.1 as usize / gap.0 as usize, "{most}");
+}

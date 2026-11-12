@@ -15,6 +15,7 @@ use tracing::{debug, error, info, warn};
 use crate::catalogue::{Catalogue, Theme};
 use crate::encode::{Cell, Enc, Format};
 use crate::places::{self, Places};
+use crate::prices::PriceOut;
 use crate::world::{BuilderWave, ManifestOut, SetWave};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,7 +131,7 @@ pub struct TableDef {
     pub key: Option<&'static str>,
 }
 
-pub const TABLES: [TableDef; 16] = [
+pub const TABLES: [TableDef; 17] = [
     TableDef { name: "lego_colors", columns: "id, name, rgb, is_trans", typed: "id integer NOT NULL, name varchar(255) NOT NULL, rgb varchar(6) NOT NULL, is_trans character(1) NOT NULL", key: Some("id") },
     TableDef { name: "lego_themes", columns: "id, name, parent_id", typed: "id integer NOT NULL, name varchar(255) NOT NULL, parent_id integer", key: Some("id") },
     TableDef { name: "lego_part_categories", columns: "id, name", typed: "id integer NOT NULL, name varchar(255) NOT NULL", key: Some("id") },
@@ -145,6 +146,7 @@ pub const TABLES: [TableDef; 16] = [
     TableDef { name: "lego_builders", columns: "builder_id, name, street_id, house_number, latitude, longitude", typed: "builder_id integer NOT NULL, name varchar(255) NOT NULL, street_id integer NOT NULL, house_number integer NOT NULL, latitude double precision NOT NULL, longitude double precision NOT NULL", key: Some("builder_id") },
     TableDef { name: "lego_collection", columns: "builder_id, row_no, set_num, typed_set_num, typed_name", typed: "builder_id integer NOT NULL, row_no integer NOT NULL, set_num varchar(255) NOT NULL, typed_set_num varchar(255), typed_name varchar(255)", key: Some("builder_id, row_no") },
     TableDef { name: "lego_purchases", columns: "purchase_id, builder_id, row_no, store, ordered_at, ordered_local, delivered_at", typed: "purchase_id bigint NOT NULL, builder_id integer NOT NULL, row_no integer NOT NULL, store varchar(64) NOT NULL, ordered_at timestamptz NOT NULL, ordered_local varchar(32) NOT NULL, delivered_at timestamptz", key: Some("purchase_id") },
+    TableDef { name: "lego_online_prices", columns: "set_num, priced_on, price_cents", typed: "set_num varchar(255) NOT NULL, priced_on date NOT NULL, price_cents integer NOT NULL", key: Some("set_num, priced_on") },
     TableDef { name: "trap_manifest", columns: "trap, origin, tbl, row_key, phase, wave, root_decade, detail", typed: "trap varchar(8) NOT NULL, origin varchar(16) NOT NULL, tbl varchar(64) NOT NULL, row_key text NOT NULL, phase varchar(32) NOT NULL, wave bigint NOT NULL, root_decade varchar(32), detail text NOT NULL", key: None },
     TableDef { name: "generator_run", columns: "key, value", typed: "key text NOT NULL, value text NOT NULL", key: Some("key") },
 ];
@@ -352,7 +354,7 @@ pub const UNIQUE_KEYS: &[(&str, &str, &str)] = &[
 
 /// An index a DBA adds beside the composite indexes, for a search they do not serve: a code by its
 /// prefix, a home by its distance or in a window of degrees, a name by its words, by a pattern or
-/// exactly. `sql` is what follows
+/// exactly, a span of days in a table written one day after another. `sql` is what follows
 /// `ON <table>`, with `{<extension>}` standing for the schema an extension is in. `extensions` are
 /// created in `public` before it is built, unless the database has them already, in any schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -430,6 +432,12 @@ pub const SEARCHES: &[Search] = &[
         name: "lego_builders_home_point_idx",
         table: "lego_builders",
         sql: "USING spgist (point(longitude, latitude))",
+        extensions: &[],
+    },
+    Search {
+        name: "lego_online_prices_priced_on_brin_idx",
+        table: "lego_online_prices",
+        sql: "USING brin (priced_on)",
         extensions: &[],
     },
 ];
@@ -823,7 +831,7 @@ pub async fn create_extensions(pool: &PgPool, s: &Settings) -> Result<ExtensionS
 }
 
 async fn copy_batch(
-    tx: &mut Transaction<'static, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     s: &Settings,
     t: &'static TableDef,
     enc: &Enc,
@@ -1007,6 +1015,7 @@ pub enum Level<'a> {
     Collection(&'a BuilderWave),
     Purchases(&'a BuilderWave),
     Manifest(&'a [ManifestOut]),
+    Prices(&'a [PriceOut]),
 }
 
 impl Level<'_> {
@@ -1020,6 +1029,7 @@ impl Level<'_> {
             Level::Collection(w) => w.collection.len(),
             Level::Purchases(w) => w.purchases.len(),
             Level::Manifest(m) => m.len(),
+            Level::Prices(p) => p.len(),
         }) as u64
     }
 
@@ -1033,6 +1043,7 @@ impl Level<'_> {
             Level::Collection(w) => w.collection.iter().for_each(|r| enc.collection(r)),
             Level::Purchases(w) => w.purchases.iter().for_each(|r| enc.purchase(r)),
             Level::Manifest(m) => m.iter().for_each(|r| enc.manifest(r)),
+            Level::Prices(p) => p.iter().for_each(|r| enc.price(r)),
         }
     }
 }
@@ -1062,7 +1073,28 @@ pub fn builder_wave_batches(label: String, w: &BuilderWave) -> Batches<'_> {
     }
 }
 
-/// Writes one wave in one transaction, parent level first. A failure rolls the whole wave back.
+/// One month of the online shop's prices, as one batch.
+pub fn price_batches(label: String, rows: &[PriceOut]) -> Batches<'_> {
+    Batches {
+        label,
+        levels: vec![("lego_online_prices", Level::Prices(rows))],
+    }
+}
+
+fn wave_error(b: &Batches<'_>, t: &'static str, rows: u64, e: sqlx::Error, rb: bool) -> LoadError {
+    let (st, msg) = sqlstate(&e);
+    LoadError {
+        wave: b.label.clone(),
+        table: t,
+        batch_rows: rows,
+        sqlstate: st,
+        message: msg,
+        rolled_back: rb,
+    }
+}
+
+/// Writes one wave in one transaction on a session of the pool, parent level first. A failure
+/// rolls the whole wave back.
 pub async fn write_wave(
     pool: &PgPool,
     s: &Settings,
@@ -1070,18 +1102,37 @@ pub async fn write_wave(
     enc: &mut Enc,
     metrics: &Metrics,
 ) -> Result<(), LoadError> {
-    let mk = |t: &'static str, rows: u64, e: sqlx::Error, rb: bool| {
-        let (st, msg) = sqlstate(&e);
-        LoadError {
-            wave: b.label.clone(),
-            table: t,
-            batch_rows: rows,
-            sqlstate: st,
-            message: msg,
-            rolled_back: rb,
-        }
-    };
-    let mut tx = pool.begin().await.map_err(|e| mk("-", 0, e, false))?;
+    let tx = pool
+        .begin()
+        .await
+        .map_err(|e| wave_error(b, "-", 0, e, false))?;
+    write_levels(tx, s, b, enc, metrics).await
+}
+
+/// Writes one batch in one transaction on `conn`, as `write_wave` writes a wave. The prices' months
+/// are all written on one session, so that each month's rows go in after the month before.
+pub async fn write_wave_on(
+    conn: &mut PgConnection,
+    s: &Settings,
+    b: &Batches<'_>,
+    enc: &mut Enc,
+    metrics: &Metrics,
+) -> Result<(), LoadError> {
+    let tx = conn
+        .begin()
+        .await
+        .map_err(|e| wave_error(b, "-", 0, e, false))?;
+    write_levels(tx, s, b, enc, metrics).await
+}
+
+async fn write_levels(
+    mut tx: Transaction<'_, Postgres>,
+    s: &Settings,
+    b: &Batches<'_>,
+    enc: &mut Enc,
+    metrics: &Metrics,
+) -> Result<(), LoadError> {
+    let mk = |t: &'static str, rows: u64, e: sqlx::Error, rb: bool| wave_error(b, t, rows, e, rb);
     for (name, level) in &b.levels {
         let rows = level.rows();
         if rows == 0 {
@@ -1484,6 +1535,10 @@ mod tests {
                 "search_lego_builders_home_point_idx",
                 "lego_builders USING spgist (point(longitude, latitude))",
             ),
+            (
+                "search_lego_online_prices_priced_on_brin_idx",
+                "lego_online_prices USING brin (priced_on)",
+            ),
         ] {
             assert!(
                 rows.contains(&(key.to_string(), value.to_string())),
@@ -1493,7 +1548,7 @@ mod tests {
     }
 
     #[test]
-    fn the_hash_and_the_sp_gist_are_built_as_a_dba_writes_them() {
+    fn the_hash_the_sp_gist_and_the_brin_are_built_as_a_dba_writes_them() {
         let create = |name: &str| {
             SEARCHES
                 .iter()
@@ -1510,6 +1565,14 @@ mod tests {
             "CREATE INDEX lego_builders_home_point_idx ON lego.lego_builders \
              USING spgist (point(longitude, latitude))"
         );
+        assert_eq!(
+            create("lego_online_prices_priced_on_brin_idx"),
+            "CREATE INDEX lego_online_prices_priced_on_brin_idx ON lego.lego_online_prices \
+             USING brin (priced_on)"
+        );
+        let prices = table("lego_online_prices");
+        assert_eq!(prices.key, Some("set_num, priced_on"));
+        assert!(prices.typed.contains("priced_on date NOT NULL"));
     }
 
     #[test]

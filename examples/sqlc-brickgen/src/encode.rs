@@ -2,6 +2,7 @@
 
 use crate::calendar;
 use crate::places;
+use crate::prices::PriceOut;
 use crate::world::{
     BuilderOut, CollectionOut, InvOut, LineOut, ManifestOut, NestOut, PurchaseOut, SetOut, Stamp,
 };
@@ -191,6 +192,20 @@ impl Enc {
         }
     }
 
+    /// A day, as days since 1970-01-01: `date`, whose binary form counts days from 2000-01-01.
+    fn date(&mut self, day: i64) {
+        match self.fmt {
+            Format::Text => {
+                let (y, m, d) = calendar::civil_from_days(day);
+                self.str(&format!("{y:04}-{m:02}-{d:02}"));
+            }
+            Format::Binary => {
+                let from_2000 = day - calendar::days_from_civil(2000, 1, 1);
+                self.i32(i32::try_from(from_2000).expect("a date fits in 32 bits"));
+            }
+        }
+    }
+
     pub fn set(&mut self, r: &SetOut) {
         self.begin(5);
         self.str(&r.set_num);
@@ -273,6 +288,14 @@ impl Enc {
         self.end();
     }
 
+    pub fn price(&mut self, r: &PriceOut) {
+        self.begin(3);
+        self.str(&r.set_num);
+        self.date(r.priced_on);
+        self.i32(r.price_cents);
+        self.end();
+    }
+
     /// A reference table row: every column text, int4 or float8, as the reference tables hold.
     pub fn reference_row(&mut self, cols: &[Cell<'_>]) {
         self.begin(cols.len() as i16);
@@ -352,6 +375,34 @@ mod tests {
         want.extend_from_slice(b"ab");
         want.extend_from_slice(&(-1i16).to_be_bytes());
         assert_eq!(e.buf, want);
+    }
+
+    #[test]
+    fn a_price_is_written_with_its_day_as_a_date() {
+        let row = PriceOut {
+            set_num: "10182-1".into(),
+            priced_on: calendar::days_from_civil(2000, 1, 3),
+            price_cents: 13_999,
+        };
+        let mut t = Enc::new(Format::Text);
+        t.price(&row);
+        assert_eq!(
+            std::str::from_utf8(&t.buf).unwrap(),
+            "10182-1\t2000-01-03\t13999\n"
+        );
+        let mut b = Enc::new(Format::Binary);
+        b.price(&row);
+        b.finish();
+        let mut want = BINARY_HEADER.to_vec();
+        want.extend_from_slice(&3i16.to_be_bytes());
+        want.extend_from_slice(&7i32.to_be_bytes());
+        want.extend_from_slice(b"10182-1");
+        want.extend_from_slice(&4i32.to_be_bytes());
+        want.extend_from_slice(&2i32.to_be_bytes());
+        want.extend_from_slice(&4i32.to_be_bytes());
+        want.extend_from_slice(&13_999i32.to_be_bytes());
+        want.extend_from_slice(&(-1i16).to_be_bytes());
+        assert_eq!(b.buf, want);
     }
 
     #[test]

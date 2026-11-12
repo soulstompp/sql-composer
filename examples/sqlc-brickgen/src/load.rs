@@ -351,7 +351,8 @@ pub const UNIQUE_KEYS: &[(&str, &str, &str)] = &[
 ];
 
 /// An index a DBA adds beside the composite indexes, for a search they do not serve: a code by its
-/// prefix, a home by its distance, a name by its words or by a pattern. `sql` is what follows
+/// prefix, a home by its distance or in a window of degrees, a name by its words, by a pattern or
+/// exactly. `sql` is what follows
 /// `ON <table>`, with `{<extension>}` standing for the schema an extension is in. `extensions` are
 /// created in `public` before it is built, unless the database has them already, in any schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -375,6 +376,16 @@ impl Search {
             sql = sql.replace(&format!("{{{e}}}"), schema);
         }
         sql
+    }
+
+    /// The index as `CREATE INDEX` builds it on its table in `schema`.
+    pub fn create_sql(&self, schema: &str, schemas: &ExtensionSchemas) -> String {
+        format!(
+            "CREATE INDEX {} ON {schema}.{} {}",
+            self.name,
+            self.table,
+            self.sql_in(schemas)
+        )
     }
 }
 
@@ -408,6 +419,18 @@ pub const SEARCHES: &[Search] = &[
         table: "lego_sets",
         sql: "USING gin (name {pg_trgm}.gin_trgm_ops)",
         extensions: &["pg_trgm"],
+    },
+    Search {
+        name: "lego_sets_name_hash_idx",
+        table: "lego_sets",
+        sql: "USING hash (name)",
+        extensions: &[],
+    },
+    Search {
+        name: "lego_builders_home_point_idx",
+        table: "lego_builders",
+        sql: "USING spgist (point(longitude, latitude))",
+        extensions: &[],
     },
 ];
 
@@ -1242,15 +1265,9 @@ pub async fn finish(
     }
     for x in searches {
         let started = Instant::now();
-        sqlx::query(AssertSqlSafe(format!(
-            "CREATE INDEX {} ON {}.{} {}",
-            x.name,
-            s.schema,
-            x.table,
-            x.sql_in(extension_schemas)
-        )))
-        .execute(&mut *conn)
-        .await?;
+        sqlx::query(AssertSqlSafe(x.create_sql(&s.schema, extension_schemas)))
+            .execute(&mut *conn)
+            .await?;
         steps.push((format!("search {}", x.name), started.elapsed()));
         info!(
             table = x.table,
@@ -1456,6 +1473,42 @@ mod tests {
         assert_eq!(
             prefixes(Indexes::parse("keys").unwrap()),
             ["function", "unique"]
+        );
+        let rows = roster_rows("lego", Indexes::ALL, &ExtensionSchemas::new());
+        for (key, value) in [
+            (
+                "search_lego_sets_name_hash_idx",
+                "lego_sets USING hash (name)",
+            ),
+            (
+                "search_lego_builders_home_point_idx",
+                "lego_builders USING spgist (point(longitude, latitude))",
+            ),
+        ] {
+            assert!(
+                rows.contains(&(key.to_string(), value.to_string())),
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hash_and_the_sp_gist_are_built_as_a_dba_writes_them() {
+        let create = |name: &str| {
+            SEARCHES
+                .iter()
+                .find(|s| s.name == name)
+                .unwrap_or_else(|| panic!("no search {name}"))
+                .create_sql("lego", &ExtensionSchemas::new())
+        };
+        assert_eq!(
+            create("lego_sets_name_hash_idx"),
+            "CREATE INDEX lego_sets_name_hash_idx ON lego.lego_sets USING hash (name)"
+        );
+        assert_eq!(
+            create("lego_builders_home_point_idx"),
+            "CREATE INDEX lego_builders_home_point_idx ON lego.lego_builders \
+             USING spgist (point(longitude, latitude))"
         );
     }
 

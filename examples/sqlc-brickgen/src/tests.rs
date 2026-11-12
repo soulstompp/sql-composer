@@ -1849,3 +1849,48 @@ fn no_store_carries_the_brand_word() {
         assert!(!name.to_lowercase().contains("lego"), "{name}");
     }
 }
+
+/// An FNV-1a digest of a table's rows as the text COPY format writes them, NULL as `\N`.
+fn digest<'a>(rows: impl Iterator<Item = &'a Vec<Option<String>>>) -> (usize, u64) {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut n = 0;
+    for r in rows {
+        n += 1;
+        let fields: Vec<&str> = r.iter().map(|f| f.as_deref().unwrap_or("\\N")).collect();
+        for b in (fields.join("\t") + "\n").bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (n, h)
+}
+
+/// The tables 0.0.2 writes keep its rows, byte for byte: each one's rows and digest as 0.0.2
+/// generated them.
+#[test]
+fn the_tables_of_0_0_2_keep_their_rows() {
+    let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
+    let db = written(&w, &generate(&w));
+    for &(name, rows, at) in AT_0_0_2 {
+        let got = digest(db[name].rows.iter());
+        assert_eq!(got, (rows, at), "{name}");
+    }
+}
+
+/// Each table 0.0.2 writes, with its rows and their digest, as 0.0.2 generated them in the test above.
+const AT_0_0_2: &[(&str, usize, u64)] = &[
+    ("lego_builders", 8, 2092772053018828666),
+    ("lego_cities", 709, 14412497516849333404),
+    ("lego_collection", 320, 8513932318829757747),
+    ("lego_colors", 6, 16190968751406240021),
+    ("lego_inventories", 3410, 6111910157886199181),
+    ("lego_inventory_parts", 23921, 10839276000175088958),
+    ("lego_inventory_sets", 1512, 16013627712116787229),
+    ("lego_part_categories", 1, 18107497270207987990),
+    ("lego_parts", 10, 12585636745175280047),
+    ("lego_postcodes", 22136, 1097434882432488448),
+    ("lego_purchases", 394, 15014263135061107806),
+    ("lego_sets", 3406, 3920315877475584214),
+    ("lego_streets", 22136, 6193023020587748521),
+    ("lego_themes", 16, 7392002530019857455),
+    ("trap_manifest", 13799, 4643659456337471162),
+];

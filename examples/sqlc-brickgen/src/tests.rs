@@ -724,7 +724,7 @@ fn the_manifest_names_exactly_the_trapped_rows() {
                     && lines.contains_key(&m.row_key)
                     && !parts.contains(m.row_key.split('|').nth(1).unwrap())
             }
-            Trap::B9 | Trap::O1 | Trap::O3 | Trap::O4 => true,
+            Trap::B9 | Trap::O1 | Trap::O3 | Trap::O4 | Trap::O6 => true,
             Trap::D1 => {
                 let p = purchases[&m.row_key];
                 purchases.values().any(|q| {
@@ -1877,13 +1877,23 @@ fn digest<'a>(rows: impl Iterator<Item = &'a Vec<Option<String>>>) -> (usize, u6
 }
 
 /// The tables 0.0.2 writes keep its rows, byte for byte: each one's rows and digest as 0.0.2
-/// generated them.
+/// generated them, the manifest's without the row of trap O6, which 0.0.3 adds.
 #[test]
 fn the_tables_of_0_0_2_keep_their_rows() {
     let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
     let db = written(&w, &generate(&w));
+    let manifest = &db["trap_manifest"];
+    let trap = manifest.at("trap");
     for &(name, rows, at) in AT_0_0_2 {
-        let got = digest(db[name].rows.iter());
+        let got = match name {
+            "trap_manifest" => digest(
+                manifest
+                    .rows
+                    .iter()
+                    .filter(|r| r[trap].as_deref() != Some("O6")),
+            ),
+            _ => digest(db[name].rows.iter()),
+        };
         assert_eq!(got, (rows, at), "{name}");
     }
 }
@@ -1983,4 +1993,28 @@ fn each_set_on_sale_has_about_a_hundred_prices() {
     );
     assert!(*least > (shelf.0 / gap.1) as usize, "{least}");
     assert!(*most <= 1 + shelf.1 as usize / gap.0 as usize, "{most}");
+}
+
+/// Trap O6 names the prices' order, the load's and no promise, in one plan row for their table.
+#[test]
+fn the_manifest_names_the_prices_order_under_o6() {
+    let w = world(500, 100, "natural:100");
+    let db = written(&w, &generate(&w));
+    let o6: Vec<(String, String, String, String)> = manifest_rows(&db)
+        .into_iter()
+        .filter(|m| m.0 == "O6")
+        .collect();
+    assert_eq!(
+        o6,
+        [(
+            "O6".to_string(),
+            "plan".to_string(),
+            "lego_online_prices".to_string(),
+            "*".to_string()
+        )]
+    );
+    assert_eq!(
+        crate::traps::decl(Trap::O6).title,
+        "rows written one day after another"
+    );
 }

@@ -1796,6 +1796,16 @@ impl World {
             ));
         }
         m.push(manifest(
+            Trap::O6,
+            Origin::Plan,
+            "lego_online_prices",
+            "*",
+            "plan",
+            -1,
+            None,
+            "rows written one day after another".into(),
+        ));
+        m.push(manifest(
             Trap::B9,
             Origin::Plan,
             "lego_sets",

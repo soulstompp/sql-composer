@@ -40,6 +40,7 @@ pub enum Trap {
     D8,
     /// Listed after the others, so that each earlier trap keeps the draws its number seeds.
     B10,
+    O6,
 }
 
 impl fmt::Display for Trap {
@@ -105,6 +106,7 @@ pub const DECLS: &[Decl] = &[
     Decl { trap: Trap::O3, title: "a range on set numbers whose split point moves with the collation", population: Population::Natural, per_million: 0, floor: 0 },
     Decl { trap: Trap::O4, title: "sets tied on their brick count at a top-N cut", population: Population::Natural, per_million: 0, floor: 0 },
     Decl { trap: Trap::O5, title: "pairs of packs whose sets' release years hold as many consecutive pairs and a different number of runs of three", population: Population::Phase, per_million: 0, floor: 0 },
+    Decl { trap: Trap::O6, title: "rows written one day after another", population: Population::Natural, per_million: 0, floor: 0 },
     Decl { trap: Trap::D1, title: "two purchases in the hour a fall-back clock reads twice", population: Population::CollectionRows, per_million: 2_000, floor: 2 },
     Decl { trap: Trap::D2, title: "a receipt printed in standard time inside a spring-forward gap", population: Population::CollectionRows, per_million: 2_000, floor: 2 },
     Decl { trap: Trap::D3, title: "a purchase whose local month is not its UTC month", population: Population::CollectionRows, per_million: 5_000, floor: 4 },
@@ -190,13 +192,14 @@ mod tests {
     fn traps_are_all_none_or_a_list_of_the_traps_that_can_be_left_out() {
         let all = parse_list("all").unwrap();
         assert!(all.contains(&Trap::K1) && all.contains(&Trap::D8) && all.contains(&Trap::O5));
-        assert!(!all.contains(&Trap::B7) && !all.contains(&Trap::O1));
+        assert!(!all.contains(&Trap::B7) && !all.contains(&Trap::O1) && !all.contains(&Trap::O6));
         assert_eq!(list_name(&all), "all");
         assert_eq!(parse_list("none"), Ok(BTreeSet::new()));
         assert_eq!(list_name(&BTreeSet::new()), "none");
         let two = parse_list(" d3 , K1 ").unwrap();
         assert_eq!(two, [Trap::K1, Trap::D3].into_iter().collect());
         assert_eq!(list_name(&two), "K1,D3");
+        assert!(parse_list("O6").unwrap_err().contains("not planted"));
         let natural = parse_list("K1,B7").unwrap_err();
         assert!(
             natural.contains("B7") && natural.contains("not planted"),

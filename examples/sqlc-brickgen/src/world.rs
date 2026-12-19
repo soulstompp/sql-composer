@@ -1557,7 +1557,7 @@ impl World {
     }
 
     /// The number and year of set `set` (see `on_sale`).
-    fn set_named(&self, set: u64) -> (String, Option<i32>) {
+    pub(crate) fn set_named(&self, set: u64) -> (String, Option<i32>) {
         let reals = self.real.cat.sets.len() as u64;
         if set < reals {
             let s = &self.real.cat.sets[set as usize];
@@ -1795,6 +1795,16 @@ impl World {
                 "rows written in a shuffled order within each wave".into(),
             ));
         }
+        m.push(manifest(
+            Trap::O6,
+            Origin::Plan,
+            "lego_online_prices",
+            "*",
+            "plan",
+            -1,
+            None,
+            "rows written one day after another".into(),
+        ));
         m.push(manifest(
             Trap::B9,
             Origin::Plan,

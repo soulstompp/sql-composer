@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.0.3
+
+- **The online shop's prices** — A new table, `lego_online_prices (set_num, priced_on, price_cents)`, primary key `(set_num, priced_on)`: the online shop's price of each set the run writes that is on sale, one row on the set's first day on sale and one on each day the price changes, every 1 to 13 days for one to three years, about a hundred rows a set. The load walks the days in order beside the waves and writes one calendar month a transaction on one session, so the table lies in the order of its days without being sorted. It is written on every load, whatever `--indexes` says. `generator_run` records `price_gap_days` and `price_shelf_days`, and the `SUMMARY prices` lines give its rows in each year. Its draws have a stream of their own, so every other table's rows are 0.0.2's.
+- **Three more search indexes** — Under `search` in `--indexes`: a hash on the sets' `name`, for a set by its exact name; an SP-GiST on the builders' homes as points, `point(longitude, latitude)`, for a window of degrees on a map; and a BRIN on the prices' `priced_on`. None needs an extension. `generator_run` records each as `search_<name>`, as it records the others.
+- **Trap O6** — The prices' rows are written one day after another, so a query that reads them without `ORDER BY` gets them by day, which looks right and is not promised. `trap_manifest` names it in one row for `lego_online_prices`. O1's tables are unchanged.
+
 ## 0.0.2
 
 - **The search extensions in a schema of their own** — `cube`, `earthdistance` and `pg_trgm` are created in `--extension-schema`, `extensions` by default, which the generator creates with the first of them; 0.0.1 created them in `public`, beside the real catalogue. An extension the database already has stays where it is. A schema a run drops (`--schema`, `--oo-schema`, a `--partitioning` schema) is refused. `--extension-schema public` creates them where 0.0.1 did, and is what PostgreSQL 15 and earlier need: there, `earthdistance`'s functions find `cube` only on the caller's `search_path`.

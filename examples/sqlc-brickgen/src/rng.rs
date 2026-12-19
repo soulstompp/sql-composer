@@ -37,6 +37,7 @@ pub enum Purpose {
     Seconds,
     Places,
     Address,
+    Price,
 }
 
 impl Rng {

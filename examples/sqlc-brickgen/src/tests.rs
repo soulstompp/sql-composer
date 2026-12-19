@@ -13,6 +13,7 @@ use crate::encode::{Enc, Format};
 use crate::load::{index_name, KeyPart, COMPOSITE_INDEXES, NAME_BYTES};
 use crate::paired;
 use crate::placement::{PatternSettings, Placement};
+use crate::prices;
 use crate::traps::{Trap, DECLS};
 use crate::world::{self, BuilderWave, SetWave, Stamp, Synthesis, World};
 
@@ -263,6 +264,7 @@ struct Everything {
     sets: Vec<SetWave>,
     builders: Vec<BuilderWave>,
     plan: Vec<world::ManifestOut>,
+    prices: Vec<prices::Month>,
 }
 
 fn generate(w: &World) -> Everything {
@@ -282,6 +284,10 @@ fn generate(w: &World) -> Everything {
         sets,
         builders,
         plan: w.plan_manifest(),
+        prices: {
+            let mut series = prices::Series::new(w, w.synthesis.sets);
+            std::iter::from_fn(|| series.next_month(w)).collect()
+        },
     }
 }
 
@@ -378,6 +384,11 @@ fn written(w: &World, e: &Everything) -> BTreeMap<&'static str, Written> {
         label: String::new(),
         levels: vec![("trap_manifest", crate::load::Level::Manifest(&e.plan))],
     });
+    batches.extend(
+        e.prices
+            .iter()
+            .map(|m| crate::load::price_batches(String::new(), &m.rows)),
+    );
     for b in &batches {
         for (name, level) in &b.levels {
             level.encode(&mut enc);
@@ -445,6 +456,7 @@ const REFERENCES: &[Reference] = &[
         "postcode_id",
     ),
     ("lego_builders", "street_id", "lego_streets", "street_id"),
+    ("lego_online_prices", "set_num", "lego_sets", "set_num"),
 ];
 
 fn cols(list: &str) -> Vec<&str> {
@@ -712,7 +724,7 @@ fn the_manifest_names_exactly_the_trapped_rows() {
                     && lines.contains_key(&m.row_key)
                     && !parts.contains(m.row_key.split('|').nth(1).unwrap())
             }
-            Trap::B9 | Trap::O1 | Trap::O3 | Trap::O4 => true,
+            Trap::B9 | Trap::O1 | Trap::O3 | Trap::O4 | Trap::O6 => true,
             Trap::D1 => {
                 let p = purchases[&m.row_key];
                 purchases.values().any(|q| {
@@ -1848,4 +1860,161 @@ fn no_store_carries_the_brand_word() {
     for (name, ..) in world::STORES {
         assert!(!name.to_lowercase().contains("lego"), "{name}");
     }
+}
+
+/// An FNV-1a digest of a table's rows as the text COPY format writes them, NULL as `\N`.
+fn digest<'a>(rows: impl Iterator<Item = &'a Vec<Option<String>>>) -> (usize, u64) {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    let mut n = 0;
+    for r in rows {
+        n += 1;
+        let fields: Vec<&str> = r.iter().map(|f| f.as_deref().unwrap_or("\\N")).collect();
+        for b in (fields.join("\t") + "\n").bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    (n, h)
+}
+
+/// The tables 0.0.2 writes keep its rows, byte for byte: each one's rows and digest as 0.0.2
+/// generated them, the manifest's without the row of trap O6, which 0.0.3 adds.
+#[test]
+fn the_tables_of_0_0_2_keep_their_rows() {
+    let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
+    let db = written(&w, &generate(&w));
+    let manifest = &db["trap_manifest"];
+    let trap = manifest.at("trap");
+    for &(name, rows, at) in AT_0_0_2 {
+        let got = match name {
+            "trap_manifest" => digest(
+                manifest
+                    .rows
+                    .iter()
+                    .filter(|r| r[trap].as_deref() != Some("O6")),
+            ),
+            _ => digest(db[name].rows.iter()),
+        };
+        assert_eq!(got, (rows, at), "{name}");
+    }
+}
+
+/// Each table 0.0.2 writes, with its rows and their digest, as 0.0.2 generated them in the test above.
+const AT_0_0_2: &[(&str, usize, u64)] = &[
+    ("lego_builders", 8, 2092772053018828666),
+    ("lego_cities", 709, 14412497516849333404),
+    ("lego_collection", 320, 8513932318829757747),
+    ("lego_colors", 6, 16190968751406240021),
+    ("lego_inventories", 3410, 6111910157886199181),
+    ("lego_inventory_parts", 23921, 10839276000175088958),
+    ("lego_inventory_sets", 1512, 16013627712116787229),
+    ("lego_part_categories", 1, 18107497270207987990),
+    ("lego_parts", 10, 12585636745175280047),
+    ("lego_postcodes", 22136, 1097434882432488448),
+    ("lego_purchases", 394, 15014263135061107806),
+    ("lego_sets", 3406, 3920315877475584214),
+    ("lego_streets", 22136, 6193023020587748521),
+    ("lego_themes", 16, 7392002530019857455),
+    ("trap_manifest", 13799, 4643659456337471162),
+];
+
+/// The online shop's prices are written one day after another: every row's day is no earlier than
+/// the row's before it, in the order the load writes them, and each month's rows are that month's.
+#[test]
+fn the_prices_are_written_one_day_after_another() {
+    let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
+    let e = generate(&w);
+    let db = written(&w, &e);
+    let t = &db["lego_online_prices"];
+    let days: Vec<&str> = t
+        .rows
+        .iter()
+        .map(|r| r[t.at("priced_on")].as_deref().expect("a day"))
+        .collect();
+    assert!(days.len() > 100_000, "{} rows", days.len());
+    for pair in days.windows(2) {
+        assert!(pair[0] <= pair[1], "{} written before {}", pair[0], pair[1]);
+    }
+    for m in &e.prices {
+        assert!(!m.rows.is_empty(), "{} holds no row", m.label);
+        for r in &m.rows {
+            let (y, mo, _) = calendar::civil_from_days(r.priced_on);
+            assert_eq!(format!("{y:04}-{mo:02}"), m.label);
+        }
+    }
+}
+
+/// Every set on sale has a launch price on its first day on sale, then a new price every 1 to 13
+/// days, a step up or down, for one to three years at most: about a hundred rows a set over a
+/// whole shelf life. No other set has a price.
+#[test]
+fn each_set_on_sale_has_about_a_hundred_prices() {
+    let w = world(3000, 100, "natural:60,wavy:20,interleaved:10,paired:10");
+    let e = generate(&w);
+    let mut by_set: HashMap<&str, Vec<&prices::PriceOut>> = HashMap::new();
+    for r in e.prices.iter().flat_map(|m| &m.rows) {
+        by_set.entry(&r.set_num).or_default().push(r);
+    }
+    let today = calendar::days_from_civil(world::TODAY.0, world::TODAY.1, world::TODAY.2);
+    let (gap, shelf) = (prices::GAP_DAYS, prices::SHELF_DAYS);
+    let mut whole_lives = Vec::new();
+    for &set in &w.buyable {
+        let set_num = w.set_named(set).0;
+        let first = w.timeline_of(set).expect("on sale").lo;
+        let rows = by_set
+            .remove(set_num.as_str())
+            .unwrap_or_else(|| panic!("{set_num} is on sale and has no price"));
+        assert_eq!(
+            rows[0].priced_on, first,
+            "{set_num} launches on its first day"
+        );
+        for pair in rows.windows(2) {
+            let days = pair[1].priced_on - pair[0].priced_on;
+            assert!((gap.0..=gap.1).contains(&days), "{set_num}: {days} days");
+            assert_ne!(pair[0].price_cents, pair[1].price_cents, "{set_num}");
+        }
+        assert!(rows.iter().all(|r| r.price_cents >= 99), "{set_num}");
+        let last = rows.last().expect("a row").priced_on;
+        assert!(last - first <= shelf.1 && last <= today, "{set_num}");
+        if first + shelf.1 < today {
+            whole_lives.push(rows.len());
+        }
+    }
+    assert!(
+        by_set.is_empty(),
+        "priced and not on sale: {:?}",
+        by_set.keys()
+    );
+    assert!(whole_lives.len() > 1000, "{} sets", whole_lives.len());
+    let mean = whole_lives.iter().sum::<usize>() as f64 / whole_lives.len() as f64;
+    assert!((95.0..=115.0).contains(&mean), "{mean} rows a set");
+    let (least, most) = (
+        whole_lives.iter().min().unwrap(),
+        whole_lives.iter().max().unwrap(),
+    );
+    assert!(*least > (shelf.0 / gap.1) as usize, "{least}");
+    assert!(*most <= 1 + shelf.1 as usize / gap.0 as usize, "{most}");
+}
+
+/// Trap O6 names the prices' order, the load's and no promise, in one plan row for their table.
+#[test]
+fn the_manifest_names_the_prices_order_under_o6() {
+    let w = world(500, 100, "natural:100");
+    let db = written(&w, &generate(&w));
+    let o6: Vec<(String, String, String, String)> = manifest_rows(&db)
+        .into_iter()
+        .filter(|m| m.0 == "O6")
+        .collect();
+    assert_eq!(
+        o6,
+        [(
+            "O6".to_string(),
+            "plan".to_string(),
+            "lego_online_prices".to_string(),
+            "*".to_string()
+        )]
+    );
+    assert_eq!(
+        crate::traps::decl(Trap::O6).title,
+        "rows written one day after another"
+    );
 }

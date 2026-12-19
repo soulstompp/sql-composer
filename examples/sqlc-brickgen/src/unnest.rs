@@ -17,7 +17,7 @@ fn stamp_text(s: &Stamp) -> String {
 
 /// Inserts one level; returns the rows the server reported and the bytes of the bound values.
 pub async fn insert(
-    tx: &mut Transaction<'static, Postgres>,
+    tx: &mut Transaction<'_, Postgres>,
     schema: &str,
     level: &Level<'_>,
 ) -> Result<(u64, u64), sqlx::Error> {
@@ -244,6 +244,26 @@ pub async fn insert(
                 .bind(f)
                 .bind(g)
                 .bind(h)
+                .execute(&mut **tx)
+                .await;
+            (sql, bytes, r)
+        }
+        Level::Prices(p) => {
+            let a: Vec<&str> = p.iter().map(|r| &*r.set_num).collect();
+            let b: Vec<String> = p
+                .iter()
+                .map(|r| {
+                    let (y, m, d) = calendar::civil_from_days(r.priced_on);
+                    format!("{y:04}-{m:02}-{d:02}")
+                })
+                .collect();
+            let c: Vec<i32> = p.iter().map(|r| r.price_cents).collect();
+            let bytes = a.iter().map(|s| s.len() as u64).sum::<u64>() + 8 * p.len() as u64;
+            let sql = q("lego_online_prices", "text[], date[], int4[]");
+            let r = sqlx::query(AssertSqlSafe(sql.as_str()))
+                .bind(a)
+                .bind(b)
+                .bind(c)
                 .execute(&mut **tx)
                 .await;
             (sql, bytes, r)

@@ -16,6 +16,7 @@ mod paired;
 mod partitions;
 mod placement;
 mod places;
+mod prices;
 mod rng;
 mod text;
 mod traps;
@@ -25,6 +26,7 @@ mod world;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -581,6 +583,14 @@ async fn run(cli: Cli) -> Result<(), String> {
         ("builders".into(), builders.to_string()),
         ("purchases_per_set".into(), PURCHASES_PER_SET.to_string()),
         (
+            "price_gap_days".into(),
+            format!("{}-{}", prices::GAP_DAYS.0, prices::GAP_DAYS.1),
+        ),
+        (
+            "price_shelf_days".into(),
+            format!("{}-{}", prices::SHELF_DAYS.0, prices::SHELF_DAYS.1),
+        ),
+        (
             "collection_rows".into(),
             world.collection_rows().to_string(),
         ),
@@ -844,6 +854,15 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
         }));
     }
+    // The online shop's prices, written beside the waves on a session of their own.
+    let series = tokio::spawn(write_prices(
+        world.clone(),
+        pool.clone(),
+        settings.clone(),
+        metrics.clone(),
+        sets_written,
+        cli.dry_run,
+    ));
     let mut failure = None;
     for w in workers {
         match w.await {
@@ -852,6 +871,17 @@ async fn run(cli: Cli) -> Result<(), String> {
             Err(e) => failure = Some(format!("worker: {e}")),
         }
     }
+    let prices_by_year = match series.await {
+        Ok(Ok(by_year)) => by_year,
+        Ok(Err(e)) => {
+            failure = Some(e.to_string());
+            BTreeMap::new()
+        }
+        Err(e) => {
+            failure = Some(format!("prices: {e}"));
+            BTreeMap::new()
+        }
+    };
     stop.store(true, Ordering::SeqCst);
     if let Some(w) = watcher {
         w.abort();
@@ -923,6 +953,9 @@ async fn run(cli: Cli) -> Result<(), String> {
     }
     for (p, (s, l)) in metrics.by_phase.lock().expect("metrics lock").iter() {
         summary(&[&"phase", p, s, l]);
+    }
+    for (year, rows) in &prices_by_year {
+        summary(&[&"prices", year, rows]);
     }
     let mut root_decades: Vec<(String, (u64, u64))> = metrics
         .by_root_decade
@@ -1034,6 +1067,70 @@ fn level_rows_and_encode(level: &load::Level<'_>, enc: &mut Enc) -> u64 {
     level.encode(enc);
     enc.finish();
     rows
+}
+
+/// Writes the online shop's prices, one calendar month a transaction, in day order, all on one
+/// session held from the first month to the last; returns the rows written in each year. It stops
+/// when a wave fails, and a month that fails rolls back and stops the waves.
+async fn write_prices(
+    world: Arc<World>,
+    pool: sqlx::PgPool,
+    settings: Settings,
+    metrics: Arc<Metrics>,
+    sets_written: u64,
+    dry: bool,
+) -> Result<BTreeMap<i64, u64>, String> {
+    let started = Instant::now();
+    let w = world.clone();
+    let mut series = tokio::task::spawn_blocking(move || prices::Series::new(&w, sets_written))
+        .await
+        .expect("generation");
+    let mut conn = if dry {
+        None
+    } else {
+        Some(
+            pool.acquire()
+                .await
+                .map_err(|e| format!("prices: connect: {e}"))?,
+        )
+    };
+    let mut enc = Enc::new(settings.format);
+    let mut by_year = BTreeMap::new();
+    loop {
+        if metrics.failed.load(Ordering::SeqCst) {
+            return Ok(by_year);
+        }
+        let w = world.clone();
+        let (back, month) = tokio::task::spawn_blocking(move || {
+            let month = series.next_month(&w);
+            (series, month)
+        })
+        .await
+        .expect("generation");
+        series = back;
+        let Some(month) = month else {
+            break;
+        };
+        let batches = load::price_batches(format!("prices/{}", month.label), &month.rows);
+        let r = match conn.as_mut() {
+            None => {
+                dry_encode(&batches, &mut enc, &metrics);
+                Ok(())
+            }
+            Some(c) => load::write_wave_on(c, &settings, &batches, &mut enc, &metrics).await,
+        };
+        if let Err(e) = r {
+            metrics.failed.store(true, Ordering::SeqCst);
+            return Err(e.to_string());
+        }
+        *by_year.entry(month.year).or_default() += month.rows.len() as u64;
+    }
+    info!(
+        rows = by_year.values().sum::<u64>(),
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "prices written"
+    );
+    Ok(by_year)
 }
 
 #[allow(clippy::too_many_arguments)]
